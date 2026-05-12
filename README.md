@@ -1,6 +1,6 @@
-# Csernansky et al. (2005) analog for claustrum morphometry
+# Displacement analysis for claustrum morphometry
 
-Per-vertex signed normal displacement and log-Jacobian analysis mirroring:
+Per-vertex signed normal displacement:
 
 > Csernansky, J.G. et al. (2005). *Preclinical detection of Alzheimer's
 > disease: hippocampal shape and volume predict dementia onset in the
@@ -76,12 +76,5 @@ Per-vertex signed normal displacement and log-Jacobian analysis mirroring:
   n(mean_v)[i]`. Negative = inward, positive = outward, units = mm.
   Exactly the Csernansky definition.
 
-- **Log-Jacobian**: per-vertex lumped area from LaPy's `Solver(mesh,
-  lump=True).mass` diagonal = (1/3) * sum of incident triangle areas.
-  `logjac_s[i] = log(a_s[i] / a_mean[i])`. This is the discrete analog
-  of the Jacobian determinant of the deformation from mean to subject
-  and is better behaved for statistics than area ratios.
-
 - **Per-vertex group test**: `lm(y ~ group + age + sex)` at each vertex,
-  vectorized via a shared design matrix, with Benjamini-Hochberg FDR
-  correction.
+  vectorized via a shared design matrix.
