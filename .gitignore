@@ -1,0 +1,58 @@
+# ---- OS / editor / IDE ----
+.DS_Store
+.idea/
+.vscode/
+.Rhistory
+.Rproj.user/
+.Rapp.history
+
+# ---- Python ----
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+
+# ---- Generated mesh / surface data (regenerable from raw inputs) ----
+spharm_input/
+spharm_input_registered/
+spharm_input_test/
+eigen_all/
+eigen_aligned/
+shape_features/
+ef_visualizations/
+ef_visualizations_aligned/
+blender/
+
+# ---- Large binary surface / eigenfunction outputs ----
+*.npy
+*.vtk
+*.ply
+*.ev
+*.stl
+*.obj
+
+# ---- Clinical / subject-level data (PHI — never commit) ----
+clinical_metadata.csv
+clinical_metadata_full.csv
+all_fs_volumes*.csv
+demographics_*.csv
+Psychose_*.csv
+executive_functions_*.csv
+
+# ---- Large derived CSVs (regenerable) ----
+all_claustrum_*.csv
+ef_histograms_*.csv
+ef5_pattern_*.csv
+
+# ---- Exploratory plots / temp outputs ----
+plot*.png
+temp-plot.html
+lhTriaPlot.png
+
+# ---- Logs / scratch ----
+*.log
+*.tmp
+scratch/
