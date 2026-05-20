@@ -41,9 +41,44 @@ from lapy import TriaMesh, Solver
 REPO = Path(__file__).resolve().parent.parent.parent
 REG_DIR = REPO / "spharm_input_registered"
 OUT_DIR = REPO / "shape_features"
+SUBJ_TPL_DIR = OUT_DIR / "subject_templates"
+EXCLUDED_SUBJECTS_CSV = OUT_DIR / "excluded_subjects.csv"
 EULER_CSV = Path("/Users/aaronalthauser/MRI_local/all_fs_volumes_backup.csv")
 EULER_THRESHOLD = -1.5  # exclude sessions with euler_z below this
 HEMIS = ["lh", "rh"]
+
+
+def load_excluded_subjects():
+    """Subject-level exclusions documented in shape_features/excluded_subjects.csv."""
+    if not EXCLUDED_SUBJECTS_CSV.exists():
+        return set()
+    df = pd.read_csv(EXCLUDED_SUBJECTS_CSV)
+    excluded = set(df["sub"].astype(str))
+    print(f"  Subject exclusions: {len(excluded)} subjects from "
+          f"{EXCLUDED_SUBJECTS_CSV.name}")
+    return excluded
+
+
+def read_vtk_polydata(path):
+    """Read ASCII VTK polydata written by build_subject_templates.py / this script."""
+    with open(path) as fh:
+        lines = fh.readlines()
+    i = 0
+    while not lines[i].startswith("POINTS"):
+        i += 1
+    n_pts = int(lines[i].split()[1]); i += 1
+    pts = []
+    while len(pts) < n_pts * 3:
+        pts.extend(float(x) for x in lines[i].split()); i += 1
+    v = np.asarray(pts).reshape(n_pts, 3)
+    while not lines[i].startswith("POLYGONS"):
+        i += 1
+    n_poly = int(lines[i].split()[1]); i += 1
+    faces = []
+    for _ in range(n_poly):
+        parts = lines[i].split()
+        faces.append([int(parts[1]), int(parts[2]), int(parts[3])]); i += 1
+    return v, np.asarray(faces, dtype=np.int32)
 
 
 def vertex_lumped_area(mesh):
@@ -115,7 +150,7 @@ def load_euler_qc():
     return excluded
 
 
-def load_hemisphere(hemi, exclude_sessions=None):
+def load_hemisphere(hemi, exclude_sessions=None, exclude_subjects=None):
     files = sorted(REG_DIR.glob(f"*_{hemi}_claustrum.vtk"))
     if not files:
         return None
@@ -130,6 +165,15 @@ def load_hemisphere(hemi, exclude_sessions=None):
             else:
                 print(f"    excluded {info['sub']} {info['ses']} (euler QC)")
         files = kept_files
+
+    # Filter out subjects in documented exclusion list
+    if exclude_subjects:
+        before = len(files)
+        files = [p for p in files
+                 if parse_session(p, hemi)["sub"] not in exclude_subjects]
+        if before != len(files):
+            print(f"    excluded {before - len(files)} sessions "
+                  f"from {len(exclude_subjects)} listed subjects")
 
     meshes = [TriaMesh.read_vtk(str(p)) for p in files]
     faces = meshes[0].t
@@ -174,10 +218,119 @@ def compute_mean_v(V, sessions, mode, metadata_path):
     raise ValueError(f"unknown mean mode: {mode}")
 
 
+def run_longitudinal(hemi, exclude_sessions, exclude_subjects):
+    """Longitudinal mode.
+
+    Reference shape = grand_template_{hemi}.vtk built by
+    build_subject_templates.py (unbiased two-stage GPA: per-subject
+    robust template, then mean across subject templates, optionally
+    group-balanced). Every session is brought into that common frame
+    via the rigid transform saved during template construction, then
+    signed normal displacement is measured vs the grand template.
+
+    Two displacement fields are emitted:
+      disp_{hemi}.npy        session vs GRAND template
+                              -- cross-sectional / group-level signal
+      disp_within_{hemi}.npy session vs that subject's own template
+                              -- pure within-subject change, baseline
+                                 anatomy removed (use for trajectory /
+                                 group x age models that should not be
+                                 confounded by between-subject shape)
+
+    Both arrays share the same row order (sessions_{hemi}.csv).
+    """
+    grand_path  = SUBJ_TPL_DIR / f"grand_template_{hemi}.vtk"
+    subj_tpl_npy = SUBJ_TPL_DIR / f"subject_templates_{hemi}.npy"
+    xform_csv    = SUBJ_TPL_DIR / f"per_session_transforms_{hemi}.csv"
+    subjects_csv = SUBJ_TPL_DIR / f"subjects_{hemi}.csv"
+    for p in (grand_path, subj_tpl_npy, xform_csv, subjects_csv):
+        if not p.exists():
+            raise FileNotFoundError(
+                f"longitudinal mode needs {p} -- run build_subject_templates.py first")
+
+    grand_v, faces = read_vtk_polydata(str(grand_path))
+    subj_templates = np.load(subj_tpl_npy)        # (n_sub, N, 3)
+    xforms = pd.read_csv(xform_csv)               # one row per session
+    subj_ids = pd.read_csv(subjects_csv)["sub"].tolist()
+    sub_to_idx = {s: i for i, s in enumerate(subj_ids)}
+
+    # Honor session and subject exclusion lists for the displacement output too
+    if exclude_sessions:
+        xforms = xforms[~xforms.apply(
+            lambda r: (r["sub"], r["ses"]) in exclude_sessions, axis=1)]
+    if exclude_subjects:
+        xforms = xforms[~xforms["sub"].isin(exclude_subjects)]
+    xforms = xforms.reset_index(drop=True)
+
+    files = sorted(REG_DIR.glob(f"*_{hemi}_claustrum.vtk"))
+    file_index = {(parse_session(p, hemi)["sub"],
+                   parse_session(p, hemi)["ses"]): p for p in files}
+
+    N = grand_v.shape[0]
+    S = len(xforms)
+    print(f"  sessions to process: {S}  vertices: {N}  faces: {faces.shape[0]}")
+
+    # Vectorize: load each session, apply its rigid transform, then measure disp
+    aligned = np.empty((S, N, 3), dtype=np.float64)
+    miss = []
+    for i, row in xforms.iterrows():
+        key = (row["sub"], row["ses"])
+        if key not in file_index:
+            miss.append(key); continue
+        V_k = TriaMesh.read_vtk(str(file_index[key])).v
+        R = np.array([[row[f"R{a}{b}"] for b in range(3)] for a in range(3)])
+        t = np.array([row["tx"], row["ty"], row["tz"]])
+        aligned[i] = V_k @ R.T + t
+    if miss:
+        print(f"    WARNING: {len(miss)} sessions in transforms CSV have no mesh on disk")
+
+    # Cross-sectional displacement: aligned visit vs GRAND template
+    normals_grand = vertex_normals_from_faces(grand_v, faces)
+    disp_cross = np.einsum("svd,vd->sv", aligned - grand_v[None], normals_grand)
+
+    # Within-subject displacement: aligned visit vs that subject's own template
+    disp_within = np.empty((S, N), dtype=np.float64)
+    for i, row in xforms.iterrows():
+        sub_idx = sub_to_idx.get(row["sub"])
+        if sub_idx is None:
+            disp_within[i] = np.nan; continue
+        T_sub = subj_templates[sub_idx]
+        n_sub = vertex_normals_from_faces(T_sub, faces)
+        disp_within[i] = np.einsum("vd,vd->v", aligned[i] - T_sub, n_sub)
+
+    # Log per-vertex area ratio vs grand template (cross-sectional Jacobian)
+    grand_mesh = TriaMesh(grand_v, faces)
+    a_grand = vertex_lumped_area(grand_mesh)
+    log_jac = np.empty((S, N), dtype=np.float64)
+    for i in range(S):
+        a_s = vertex_lumped_area(TriaMesh(aligned[i], faces))
+        log_jac[i] = np.log(a_s / a_grand)
+
+    # Persist outputs alongside the previous mode's outputs
+    write_vtk(str(OUT_DIR / f"mean_surface_{hemi}.vtk"), grand_v, faces)
+    np.save(OUT_DIR / f"disp_{hemi}.npy", disp_cross.astype(np.float32))
+    np.save(OUT_DIR / f"disp_within_{hemi}.npy", disp_within.astype(np.float32))
+    np.save(OUT_DIR / f"logjac_{hemi}.npy", log_jac.astype(np.float32))
+    sessions_out = xforms[["sub", "ses"]].copy()
+    sessions_out["file"] = sessions_out.apply(
+        lambda r: f"{r['sub']}_{r['ses']}_{hemi}_claustrum.vtk", axis=1)
+    sessions_out.to_csv(OUT_DIR / f"sessions_{hemi}.csv", index=False)
+
+    print(f"  disp (vs grand) : mean |{np.abs(disp_cross).mean():.3f}| mm, "
+          f"range [{disp_cross.min():.2f}, {disp_cross.max():.2f}]")
+    print(f"  disp (within)   : mean |{np.abs(disp_within).mean():.3f}| mm, "
+          f"range [{np.nanmin(disp_within):.2f}, {np.nanmax(disp_within):.2f}]")
+    print(f"  log-jac         : SD {log_jac.std():.3f}, "
+          f"range [{log_jac.min():.2f}, {log_jac.max():.2f}]")
+    print(f"  wrote disp_{hemi}.npy, disp_within_{hemi}.npy, logjac_{hemi}.npy, "
+          f"mean_surface_{hemi}.vtk, sessions_{hemi}.csv\n")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mean-mode", choices=["pooled", "balanced"],
-                    default="pooled")
+    ap.add_argument("--mean-mode",
+                    choices=["pooled", "balanced", "longitudinal"],
+                    default="longitudinal")
     ap.add_argument("--metadata", type=str, default=None,
                     help="CSV with columns sub,ses,group (required for balanced)")
     args = ap.parse_args()
@@ -188,10 +341,16 @@ def main():
     print(f"Mean mode:         {args.mean_mode}\n")
 
     exclude = load_euler_qc()
+    excluded_subs = load_excluded_subjects()
 
     for hemi in HEMIS:
         print(f"=== {hemi.upper()} ===")
-        loaded = load_hemisphere(hemi, exclude_sessions=exclude)
+        if args.mean_mode == "longitudinal":
+            run_longitudinal(hemi, exclude, excluded_subs)
+            continue
+
+        loaded = load_hemisphere(hemi, exclude_sessions=exclude,
+                                 exclude_subjects=excluded_subs)
         if loaded is None:
             print(f"  no files matching *_{hemi}_claustrum.vtk, skipping\n")
             continue
